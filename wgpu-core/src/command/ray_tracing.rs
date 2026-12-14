@@ -1,10 +1,5 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    cmp::max,
-    mem,
-    num::NonZeroU64,
-    ops::{Deref, Range},
-};
+use core::{cmp::max, mem, num::NonZeroU64, ops::Range};
 
 use wgt::{math::align_to, BufferUsages, BufferUses, Features};
 
@@ -12,6 +7,7 @@ use crate::{
     command::encoder::EncodingState,
     ray_tracing::{AsAction, AsBuild, TlasBuild, ValidateAsActionsError},
     resource::{Buffer, InvalidResourceError},
+    track::{BlasBuildTracker, TlasBuildTracker},
 };
 use crate::{command::EncoderStateError, device::resource::CommandIndices};
 use crate::{
@@ -545,6 +541,8 @@ impl CommandBufferMutable {
         &self,
         snatch_guard: &SnatchGuard,
         command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
+        blas_tracker: &mut BlasBuildTracker,
+        tlas_tracker: &mut TlasBuildTracker,
     ) -> Result<(), ValidateAsActionsError> {
         profiling::scope!("CommandEncoder::[submission]::validate_as_actions");
         for action in &self.as_actions {
@@ -566,39 +564,36 @@ impl CommandBufferMutable {
                             // internal buffer, will terminate.
                             _ => BlasCompactState::Idle,
                         };
-                        *blas.built_index.write() = Some(build_command_index);
+                        blas_tracker.track_build(blas, build_command_index);
                     }
 
                     for tlas_build in build.tlas_s_built.iter() {
                         for blas in &tlas_build.dependencies {
-                            if blas.built_index.read().is_none() {
+                            if blas_tracker.build_index(blas).is_none() {
                                 return Err(ValidateAsActionsError::UsedUnbuiltBlas(
                                     blas.error_ident(),
                                     tlas_build.tlas.error_ident(),
                                 ));
                             }
                         }
-                        *tlas_build.tlas.built_index.write() = Some(build_command_index);
-                        tlas_build
-                            .tlas
-                            .dependencies
-                            .write()
-                            .clone_from(&tlas_build.dependencies);
-                        *tlas_build.tlas.max_intersection_index.write() =
-                            tlas_build.max_intersection_idx;
-                        *tlas_build.tlas.required_intersection_types.write() =
-                            tlas_build.required_intersection_types.clone();
+                        tlas_tracker.track_build(
+                            &tlas_build.tlas,
+                            build_command_index,
+                            &tlas_build.dependencies,
+                            tlas_build.max_intersection_idx,
+                            &tlas_build.required_intersection_types,
+                        );
                     }
                 }
                 AsAction::BindTlas(tlas) => {
-                    let tlas_build_index = tlas.built_index.read();
-                    let dependencies = tlas.dependencies.read();
+                    let tlas_build_index = tlas_tracker.build_index(tlas);
+                    let mut dependencies = None;
 
-                    if (*tlas_build_index).is_none() {
+                    if tlas_build_index.is_none() {
                         return Err(ValidateAsActionsError::UsedUnbuiltTlas(tlas.error_ident()));
                     }
-                    for blas in dependencies.deref() {
-                        let blas_build_index = *blas.built_index.read();
+                    for blas in tlas_tracker.build_dependencies(tlas, &mut dependencies) {
+                        let blas_build_index = blas_tracker.build_index(blas);
                         if blas_build_index.is_none() {
                             return Err(ValidateAsActionsError::UsedUnbuiltBlas(
                                 tlas.error_ident(),
@@ -615,12 +610,12 @@ impl CommandBufferMutable {
                     }
                 }
                 AsAction::TraceTlas(tlas, intersection_types) => {
-                    let current_max = tlas.max_intersection_index.read();
+                    let current_max = tlas_tracker.build_max_intersection_idx(tlas);
 
                     let max_intersection_len = u32::try_from(intersection_types.len())
                         .expect("should be smaller than a u32");
 
-                    if let Some(current_max) = *current_max {
+                    if let Some(current_max) = current_max {
                         if current_max >= max_intersection_len {
                             return Err(ValidateAsActionsError::TlasIntersectionInvalid(
                                 tlas.error_ident(),
@@ -629,9 +624,10 @@ impl CommandBufferMutable {
                             ));
                         }
                     }
-                    drop(current_max);
 
-                    let required_intersection_types = tlas.required_intersection_types.read();
+                    let mut required_intersection_types = None;
+                    let required_intersection_types = tlas_tracker
+                        .build_required_intersection_types(tlas, &mut required_intersection_types);
 
                     for intersection_ty in required_intersection_types.iter() {
                         let Ok(index) = usize::try_from(intersection_ty.index) else {
@@ -668,7 +664,11 @@ impl CommandBufferMutable {
         Ok(())
     }
 
-    pub(crate) fn set_acceleration_structure_dependencies(&self, snatch_guard: &SnatchGuard) {
+    pub(crate) fn set_acceleration_structure_dependencies(
+        &self,
+        snatch_guard: &SnatchGuard,
+        tlas_tracker: &TlasBuildTracker,
+    ) {
         profiling::scope!("CommandEncoder::[submission]::set_acceleration_structure_dependencies");
         let mut dependencies = Vec::new();
         for action in &self.as_actions {
@@ -679,7 +679,13 @@ impl CommandBufferMutable {
                     }
                 }
                 AsAction::BindTlas(tlas) => {
-                    dependencies.extend(tlas.dependencies.read().iter().map(Arc::clone));
+                    let mut dep_store = None;
+                    dependencies.extend(
+                        tlas_tracker
+                            .build_dependencies(tlas, &mut dep_store)
+                            .iter()
+                            .map(Arc::clone),
+                    );
                 }
                 // Any tlas traced against must also be bound.
                 AsAction::TraceTlas(..) => {}

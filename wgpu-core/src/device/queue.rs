@@ -1673,6 +1673,9 @@ impl Queue {
             let mut used_surface_textures = track::TextureUsageScope::default();
             let mut baked_command_buffers = Vec::with_capacity(command_buffers.len());
 
+            let mut blas_tracker = track::BlasBuildTracker::default();
+            let mut tlas_tracker = track::TlasBuildTracker::default();
+
             if !command_buffers.is_empty() {
                 profiling::scope!("prepare");
 
@@ -1714,6 +1717,8 @@ impl Queue {
                                 &mut submission.surface_textures,
                                 &mut used_surface_textures,
                                 &mut submission.command_index_guard,
+                                &mut blas_tracker,
+                                &mut tlas_tracker,
                             );
                             if let Err(err) = res {
                                 #[cfg(feature = "trace")]
@@ -1731,8 +1736,10 @@ impl Queue {
                                 self.trace_submission(submit_index, commands);
                             }
 
-                            cmd_buf_data
-                                .set_acceleration_structure_dependencies(&submission.snatch_guard);
+                            cmd_buf_data.set_acceleration_structure_dependencies(
+                                &submission.snatch_guard,
+                                &tlas_tracker,
+                            );
                             cmd_buf_data.into_baked_commands()
                         }
                         Err(err) => {
@@ -1767,6 +1774,9 @@ impl Queue {
                 //    can actually occur should also be encoder errors, but we map
                 //    everything to device loss, just in case.
                 lose_device_on_error = true;
+
+                blas_tracker.apply();
+                tlas_tracker.apply();
 
                 // Note: locking the trackers has to be done after the storages
                 let mut trackers = self.device.trackers.lock();
@@ -2275,6 +2285,8 @@ fn validate_command_buffer(
     surface_textures: &mut FastHashMap<*const Texture, Arc<Texture>>,
     used_surface_textures: &mut track::TextureUsageScope,
     command_index_guard: &mut RwLockWriteGuard<CommandIndices>,
+    blas_tracker: &mut track::BlasBuildTracker,
+    tlas_tracker: &mut track::TlasBuildTracker,
 ) -> Result<(), QueueSubmitError> {
     command_buffer.same_device_as(queue)?;
 
@@ -2330,9 +2342,12 @@ fn validate_command_buffer(
             }
         }
 
-        if let Err(e) =
-            cmd_buf_data.validate_acceleration_structure_actions(snatch_guard, command_index_guard)
-        {
+        if let Err(e) = cmd_buf_data.validate_acceleration_structure_actions(
+            snatch_guard,
+            command_index_guard,
+            blas_tracker,
+            tlas_tracker,
+        ) {
             return Err(e.into());
         }
     }

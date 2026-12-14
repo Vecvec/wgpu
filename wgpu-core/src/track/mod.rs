@@ -95,6 +95,7 @@ Device <- CommandBuffer = insert(device.start, device.end, buffer.start, buffer.
 [`UsageScope`]: https://gpuweb.github.io/gpuweb/#programming-model-synchronization
 */
 
+mod acceleration_structure_builds;
 mod blas;
 mod buffer;
 mod metadata;
@@ -119,6 +120,7 @@ use core::{fmt, mem, ops};
 use thiserror::Error;
 
 pub(crate) use crate::track::query_set::QuerySetTracker;
+pub(crate) use acceleration_structure_builds::{BlasBuildTracker, TlasBuildTracker};
 pub(crate) use buffer::{
     BufferBindGroupState, BufferTracker, BufferUsageScope, DeviceBufferTracker,
 };
