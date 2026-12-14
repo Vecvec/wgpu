@@ -555,15 +555,6 @@ impl CommandBufferMutable {
 
                     command_index_guard.next_acceleration_structure_build_command_index += 1;
                     for blas in build.blas_s_built.iter() {
-                        let mut state_lock = blas.compacted_state.lock();
-                        *state_lock = match *state_lock {
-                            BlasCompactState::Compacted => {
-                                unreachable!("Should be validated out in build.")
-                            }
-                            // Reset the compacted state to idle. This means any prepares, before mapping their
-                            // internal buffer, will terminate.
-                            _ => BlasCompactState::Idle,
-                        };
                         blas_tracker.track_build(blas, build_command_index);
                     }
 

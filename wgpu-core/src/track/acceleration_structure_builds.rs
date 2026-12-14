@@ -5,14 +5,14 @@ use nt::FastHashMap;
 
 use crate::{
     lock::RwLockReadGuard,
-    resource::{Blas, Tlas, TlasIntersectionType, Trackable},
+    resource::{Blas, BlasCompactState, Tlas, TlasIntersectionType, Trackable},
     track::TrackerIndex,
 };
 
 #[derive(Default)]
 pub struct BlasBuildTracker {
     changed_states: FastHashMap<TrackerIndex, NonZeroU64>,
-    updated: Vec<Arc<Blas>>,
+    built: Vec<Arc<Blas>>,
 }
 
 impl BlasBuildTracker {
@@ -29,12 +29,22 @@ impl BlasBuildTracker {
             .insert(blas.tracker_index(), build_idx)
             .is_none()
         {
-            self.updated.push(blas.clone());
+            self.built.push(blas.clone());
         }
     }
 
     pub fn apply(mut self) {
-        for blas in self.updated {
+        for blas in self.built {
+            let mut state_lock = blas.compacted_state.lock();
+            *state_lock = match *state_lock {
+                BlasCompactState::Compacted => {
+                    unreachable!("Should be validated out in build.")
+                }
+                // Reset the compacted state to idle. This means any prepares, before mapping their
+                // internal buffer, will terminate.
+                _ => BlasCompactState::Idle,
+            };
+            drop(state_lock);
             *blas.built_index.write() = Some(
                 self.changed_states
                     .remove(&blas.tracker_index())
@@ -47,7 +57,7 @@ impl BlasBuildTracker {
 #[derive(Default)]
 pub struct TlasBuildTracker {
     changed_states: FastHashMap<TrackerIndex, TlasBuildData>,
-    updated: Vec<Arc<Tlas>>,
+    built: Vec<Arc<Tlas>>,
 }
 
 struct TlasBuildData {
@@ -112,12 +122,12 @@ impl TlasBuildTracker {
             )
             .is_none()
         {
-            self.updated.push(tlas.clone());
+            self.built.push(tlas.clone());
         }
     }
 
     pub fn apply(mut self) {
-        for tlas in self.updated {
+        for tlas in self.built {
             let state = self
                 .changed_states
                 .remove(&tlas.tracker_index())

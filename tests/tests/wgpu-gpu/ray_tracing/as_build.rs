@@ -27,6 +27,7 @@ pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
         BLAS_FIRST_VERTEX,
         INVALID_INSTANCE_FLAGS,
         FAILED_BUILD_TRACKING_NOT_APPLIED,
+        FAILED_BUILD_SUBMIT_DOESNT_STOP_COMPACT,
     ]);
 }
 
@@ -992,4 +993,65 @@ fn failed_build_tracking_not_applied(ctx: TestingContext) {
         || ctx.queue.submit([tlas_build_encoder.finish()]),
         None,
     );
+}
+
+#[apply(gpu_test!)]
+static FAILED_BUILD_SUBMIT_DOESNT_STOP_COMPACT: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            .limits(acceleration_structure_limits())
+            .features(wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+    )
+    .run_sync(failed_build_submit_doesnt_stop_compact);
+
+// Test that if a build is in a submission that failed, its compaction preparation will not stop.
+fn failed_build_submit_doesnt_stop_compact(ctx: TestingContext) {
+    let as_ctx = super::AsBuildContext::new(
+        &ctx,
+        AccelerationStructureFlags::ALLOW_COMPACTION,
+        AccelerationStructureFlags::empty(),
+    );
+    let buffer = ctx.device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+
+    // First build the blas so it can be compacted.
+    let mut blas_build_encoder = ctx.device.create_command_encoder(&Default::default());
+
+    blas_build_encoder.build_acceleration_structures([&as_ctx.blas_build_entry()], []);
+
+    ctx.queue.submit([blas_build_encoder.finish()]);
+
+    as_ctx.blas.prepare_compaction_async(|res| res.unwrap());
+    ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+    // The blas should now be ready for compaction
+    assert!(as_ctx.blas.ready_for_compaction());
+
+    let mut blas_build_encoder = ctx.device.create_command_encoder(&Default::default());
+
+    blas_build_encoder.build_acceleration_structures([&as_ctx.blas_build_entry()], []);
+
+    let mut invalid_encoder = ctx.device.create_command_encoder(&Default::default());
+
+    // A *very* invalid build, so that the submission will fail
+    invalid_encoder.copy_buffer_to_buffer(&buffer, 0, &buffer, 4, None);
+
+    let invalid_command_buffer = fail(&ctx.device, || invalid_encoder.finish(), None);
+
+    fail(
+        &ctx.device,
+        || {
+            ctx.queue
+                .submit([blas_build_encoder.finish(), invalid_command_buffer])
+        },
+        None,
+    );
+
+    // The blas should remain ready for compaction despite the failed build
+    assert!(as_ctx.blas.ready_for_compaction());
 }
